@@ -8,6 +8,7 @@ use Civi\Core\Event\GenericHookEvent;
 use Civi\Core\Service\AutoSubscriber;
 use CRM_Core_PseudoConstant;
 use CRM_Core_Session;
+use CRM_Core_Transaction;
 use CRM_Hubspot_ApiClient;
 use CRM_Hubspot_UpdateContactSyncTableTrait as UpdateContactSyncTableTrait;
 use CRM_Queue_Task;
@@ -82,9 +83,15 @@ class MergeContacts extends AutoSubscriber {
   public static function scheduleHubspotContactMerge(GenericHookEvent $event): void {
     if ($event->type !== 'sqls') return;
 
-    $primary_id = (int) $event->mainId;
-    $duplicate_id = (int) $event->otherId;
+    // Queueing within the merge transaction can deadlock with queue runners
+    CRM_Core_Transaction::addCallback(
+      CRM_Core_Transaction::PHASE_POST_COMMIT,
+      [__CLASS__, 'queueHubspotContactMerge'],
+      [(int) $event->mainId, (int) $event->otherId]
+    );
+  }
 
+  public static function queueHubspotContactMerge(int $primary_id, int $duplicate_id): void {
     $queue = Civi::queue('hubspot-sync-merge-contacts', [
       'type'           => 'SqlParallel',
       'runner'         => 'task',
@@ -113,23 +120,17 @@ class MergeContacts extends AutoSubscriber {
     int $primary_id,
     int $duplicate_id
   ): bool {
-    $merge_delete_count = Api4\Activity::get(FALSE)
-      ->selectRowCount()
-      ->addWhere('activity_type_id:name', '=', 'Contact Deleted by Merge')
-      ->addWhere('target_contact_id', 'CONTAINS', $duplicate_id)
-      ->execute();
-
-    if ($merge_delete_count->rowCount < 1) return TRUE;
-
     $primary_contact = Api4\Contact::get(FALSE)
       ->addSelect('hubspot_sync.hubspot_id', 'hubspot_sync.sync_status')
       ->addWhere('id', '=', $primary_id)
       ->execute()
       ->first();
 
+    // Skip if the merge failed or the duplicate was restored since
     $duplicate_contact = Api4\Contact::get(FALSE)
       ->addSelect('hubspot_sync.hubspot_id', 'hubspot_sync.sync_status')
       ->addWhere('id', '=', $duplicate_id)
+      ->addWhere('is_deleted', '=', TRUE)
       ->execute()
       ->first();
 

@@ -38,12 +38,43 @@ class SyncSubscriptions extends Api4\Generic\AbstractAction {
    */
   protected bool $forceFromLocalSubscriptions = FALSE;
 
+  /**
+   * Number of subscription events to fetch from HubSpot per request
+   *
+   * @var int
+   */
+  protected int $eventPageSize = 100;
+
+  /**
+   * Number of subscription timeline items to fetch from HubSpot per request
+   *
+   * @var int
+   */
+  protected int $timelinePageSize = 1000;
+
+  /**
+   * Number of local subscriptions to load per query
+   *
+   * @var int
+   */
+  protected int $subscriptionPageSize = 10000;
+
   private static array $hubspotSubscriptionDefinitions;
   private static array $subscriptions;
 
   const QUEUE = 'hubspot-sync-subscriptions';
 
   public function _run(Api4\Generic\Result $result) {
+    // Each page of events is resolved with a single contacts batch read, which HubSpot caps at 100 inputs
+    if ($this->eventPageSize > 100) {
+      throw new \CRM_Core_Exception('eventPageSize must not be greater than 100');
+    }
+
+    // A limit of 0 means "no limit" in APIv4, so paging would never advance
+    if ($this->subscriptionPageSize < 1) {
+      throw new \CRM_Core_Exception('subscriptionPageSize must be greater than 0');
+    }
+
     $result['received'] = 0;
     $result['sent'] = 0;
 
@@ -61,8 +92,8 @@ class SyncSubscriptions extends Api4\Generic\AbstractAction {
 
     $from = new DateTimeImmutable($latest_sync_activity['activity_date_time'] ?? '@0');
 
-    foreach (self::getSubscriptionEvents($from) as $event) {
-      $contact_id = self::resolveHubspotContactId($event['hubspot_contact_id']);
+    foreach (self::getSubscriptionEvents($from, $this->eventPageSize, $this->timelinePageSize) as $event) {
+      $contact_id = $event['contact_id'];
 
       if (is_null($contact_id)) continue;
 
@@ -93,7 +124,7 @@ class SyncSubscriptions extends Api4\Generic\AbstractAction {
 
     $subscription_updater = new BatchSubscriptionUpdater(['queue_name' => self::QUEUE, 'batch_size' => 100]);
 
-    foreach (self::getRecentSubscriptionChanges($this->forceFromLocalSubscriptions ? NULL : $from) as $contact_subscription) {
+    foreach (self::getRecentSubscriptionChanges($this->forceFromLocalSubscriptions ? NULL : $from, $this->subscriptionPageSize) as $contact_subscription) {
       $status = $contact_subscription['status'] === 'opt_in' ? 'SUBSCRIBED' : 'UNSUBSCRIBED';
 
       $update = [
@@ -123,7 +154,7 @@ class SyncSubscriptions extends Api4\Generic\AbstractAction {
     $subscription_updater->flush();
   }
 
-  private static function getChangeEvents(int $earliest_time, int $latest_time): array {
+  private static function getChangeEvents(int $earliest_time, int $latest_time, int $page_size): array {
     $change_events = [];
     $has_more = TRUE;
     $offset = NULL;
@@ -133,7 +164,7 @@ class SyncSubscriptions extends Api4\Generic\AbstractAction {
         'startTimestamp' => $earliest_time,
         'endTimestamp'   => $latest_time,
         'offset'         => $offset,
-        'limit'          => 1000,
+        'limit'          => $page_size,
       ]);
 
       $timeline_response_body = json_decode((string) $timeline_response->getBody(), TRUE);
@@ -152,8 +183,7 @@ class SyncSubscriptions extends Api4\Generic\AbstractAction {
     return $change_events;
   }
 
-  private static function getRecentSubscriptionChanges(?DateTimeImmutable $from) {
-    $page_size = 10000;
+  private static function getRecentSubscriptionChanges(?DateTimeImmutable $from, int $page_size) {
     $offset = 0;
 
     while (TRUE) {
@@ -193,12 +223,12 @@ class SyncSubscriptions extends Api4\Generic\AbstractAction {
     }
   }
 
-  private static function getSubscriptionEvents(DateTimeImmutable $from) {
+  private static function getSubscriptionEvents(DateTimeImmutable $from, int $page_size, int $timeline_page_size) {
     while (TRUE) {
       $events_result = ApiClient::getEvents([
         'after'          => $page ?? NULL,
         'eventType'      => self::SUBSCRIPTION_STATUS_EVENT,
-        'limit'          => 10,
+        'limit'          => $page_size,
         'occurredAfter'  => $from->format('c'),
         'sort'           => 'occurredAt',
       ]);
@@ -219,7 +249,7 @@ class SyncSubscriptions extends Api4\Generic\AbstractAction {
 
       $latest_time = self::toTimestampMilliseconds(end($events)['date']);
       $earliest_time = self::toTimestampMilliseconds(reset($events)['date']);
-      $change_events = self::getChangeEvents($earliest_time, $latest_time);
+      $change_events = self::getChangeEvents($earliest_time, $latest_time, $timeline_page_size);
 
       foreach ($events as $i => $event) {
         $event_id = $event['id'];
@@ -241,10 +271,14 @@ class SyncSubscriptions extends Api4\Generic\AbstractAction {
         []
       );
 
+      $contact_ids = self::resolveHubspotContactIds(array_column($events, 'hubspot_contact_id'));
+
       foreach ($events as $event) {
         $email = $hubspot_contact_emails[$event['hubspot_contact_id']] ?? NULL;
 
         if (empty($email)) continue;
+
+        $event['contact_id'] = $contact_ids[$event['hubspot_contact_id']] ?? NULL;
 
         yield $event;
       }
@@ -255,13 +289,29 @@ class SyncSubscriptions extends Api4\Generic\AbstractAction {
     }
   }
 
-  private static function resolveHubspotContactId(string $hubspot_contact_id): ?int {
-    return Api4\Contact::get(FALSE)
-      ->addSelect('id')
-      ->addWhere('hubspot_sync.hubspot_id', '=', $hubspot_contact_id)
-      ->setLimit(1)
-      ->execute()
-      ->first()['id'] ?? NULL;
+  /**
+   * @return int[] CiviCRM contact IDs, keyed by HubSpot contact ID
+   */
+  private static function resolveHubspotContactIds(array $hubspot_contact_ids): array {
+    $contacts = Api4\Contact::get(FALSE)
+      ->addSelect('id', 'hubspot_sync.hubspot_id')
+      ->addWhere('hubspot_sync.hubspot_id', 'IN', array_unique($hubspot_contact_ids))
+      // deleted and merged contacts keep their HubSpot ID, which may now belong to another contact
+      ->addWhere('is_deleted', '=', FALSE)
+      ->addClause('OR',
+        ['hubspot_sync.sync_status', 'IS NULL'],
+        ['hubspot_sync.sync_status', 'NOT IN', ['deleted', 'merged']]
+      )
+      ->addOrderBy('id', 'ASC')
+      ->execute();
+
+    $contact_ids = [];
+
+    foreach ($contacts as $contact) {
+      $contact_ids[$contact['hubspot_sync.hubspot_id']] ??= $contact['id'];
+    }
+
+    return $contact_ids;
   }
 
   private static function resolveHubspotSubscriptionId(string $hubspot_subscription_id): ?int {
